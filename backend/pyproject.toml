@@ -1,0 +1,35 @@
+[project]
+name = "editflow-backend"
+version = "0.1.0"
+description = "EditFlow AI FastAPI backend and FFmpeg Redis worker"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "sqlalchemy>=2.0.36",
+    "psycopg[binary]>=3.2.3",
+    "alembic>=1.14.0",
+    "pydantic>=2.10.0",
+    "email-validator>=2.2.0",
+    "pydantic-settings>=2.6.1",
+    "redis>=5.2.0",
+    "boto3>=1.35.0",
+    "httpx>=0.28.0",
+    "python-multipart>=0.0.17",
+    "pyjwt>=2.10.0",
+    "passlib[bcrypt]>=1.7.4",
+    "bcrypt>=4.2.0,<5.0.0",
+    "pillow>=11.0.0",
+    "razorpay>=1.4.2",
+    "scenedetect>=0.6.5",
+    "opencv-python-headless>=4.10.0,<5.0.0",
+    "faster-whisper>=1.1.0",
+    "pytest>=8.3.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
