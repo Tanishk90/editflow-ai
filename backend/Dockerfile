@@ -19,5 +19,6 @@ COPY pyproject.toml ./
 RUN pip install --no-cache-dir .
 
 COPY . .
+RUN chmod +x /app/start.sh
 
-CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
+CMD ["./start.sh"]
