@@ -35,14 +35,21 @@ class Settings(BaseSettings):
                 return "postgresql+psycopg://" + value[len("postgresql://"):]
         return value
 
-    # Redis & Worker
+    # Queue & Worker (auto, redis, postgres)
+    QUEUE_BACKEND: str = "auto"
     REDIS_URL: str = "redis://localhost:6379/0"
-    WORKER_CONCURRENCY: int = 2
-    MAX_CONCURRENT_JOBS_PER_USER: int = 2
+    POSTGRES_POLL_INTERVAL_SECONDS: float = 2.0
+    RUN_EMBEDDED_WORKER: bool = False
+    WORKER_CONCURRENCY: int = 1
+    MAX_CONCURRENT_JOBS_PER_USER: int = 1
 
-    # FFmpeg
+    # FFmpeg & Low-Memory Free-Tier Controls
+    LOW_MEMORY_MODE: bool = False
     FFMPEG_BIN: str = "ffmpeg"
     FFPROBE_BIN: str = "ffprobe"
+    FFMPEG_THREADS: int = 1
+    FFMPEG_PRESET: str = "veryfast"
+    MAX_OUTPUT_HEIGHT: int = 720
 
     # Storage (local signed S3-compatible or real S3/R2/MinIO)
     S3_MODE: str = "local"
@@ -65,6 +72,7 @@ class Settings(BaseSettings):
 
     # Speech-to-Text (auto, openai, faster_whisper, local)
     STT_PROVIDER: str = "auto"
+    ALLOW_LOCAL_WHISPER: bool = False
     WHISPER_MODEL: str = "whisper-1"
     FASTER_WHISPER_MODEL: str = "tiny"
     ANALYSIS_FACE_SAMPLE_FPS: float = 1.0

@@ -1,7 +1,9 @@
+import gc
 from pathlib import Path
 
 from scenedetect import ContentDetector, SceneManager, open_video
 
+from app.config import settings
 from app.schemas import SceneSegment
 
 
@@ -26,12 +28,18 @@ def detect_scenes(
         scene_manager = SceneManager()
         scene_manager.add_detector(ContentDetector(threshold=threshold, min_scene_len=15))
 
-        # Skip intermediate frames on long (>5 min) videos to keep CPU cost low
-        frame_skip = 2 if duration_seconds > 300 else 0
+        # Skip intermediate frames to keep CPU and RAM low on free-tier containers
+        if settings.LOW_MEMORY_MODE:
+            frame_skip = 3 if duration_seconds > 120 else 1
+        else:
+            frame_skip = 2 if duration_seconds > 300 else 0
         scene_manager.detect_scenes(video=video, frame_skip=frame_skip, show_progress=False)
         scene_list = scene_manager.get_scene_list()
+        del video, scene_manager
     except Exception:
         scene_list = []
+    finally:
+        gc.collect()
 
     if not scene_list:
         return [

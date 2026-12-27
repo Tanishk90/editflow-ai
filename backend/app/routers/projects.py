@@ -281,7 +281,18 @@ def trigger_analysis(
     db.add(job)
     db.commit()
     db.refresh(job)
-    enqueue_analysis_job(job.id)
+    try:
+        enqueue_analysis_job(job.id)
+    except Exception as exc:
+        job.status = "failed"
+        job.current_step = "failed"
+        job.error_message = "Queue service unavailable. Click Re-analyze to retry."
+        project.analysis_status = "failed"
+        db.commit()
+        raise HTTPException(
+            status_code=503,
+            detail="Analysis queue unavailable; please retry in a moment.",
+        ) from exc
 
     return {
         "project": _serialize_project(project),
@@ -333,8 +344,35 @@ def retry_analysis(
     project.analysis_status = "queued"
     db.commit()
     db.refresh(latest)
-    enqueue_analysis_job(latest.id)
+    try:
+        enqueue_analysis_job(latest.id)
+    except Exception as exc:
+        latest.status = "failed"
+        latest.current_step = "failed"
+        latest.error_message = "Queue service unavailable. Click Re-analyze to retry."
+        project.analysis_status = "failed"
+        db.commit()
+        raise HTTPException(
+            status_code=503,
+            detail="Analysis queue unavailable; please retry in a moment.",
+        ) from exc
     return {"analysis_job": _serialize_analysis_job(latest)}
+
+
+async def _save_upload_stream(file: UploadFile, dest_path: Path, max_bytes: int, label: str) -> None:
+    total = 0
+    with dest_path.open("wb") as out:
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"{label} exceeds {round(max_bytes / (1024 * 1024))} MB limit",
+                )
+            out.write(chunk)
 
 
 @router.post("/{project_id}/assets/logo")
@@ -349,10 +387,9 @@ async def upload_logo_asset(
     if ext not in {".png", ".jpg", ".jpeg", ".webp"}:
         raise HTTPException(status_code=400, detail="Logo must be PNG, JPEG, or WebP")
 
-    data = await file.read()
     with tempfile.TemporaryDirectory(prefix="editflow_logo_") as tmp:
         tmp_path = Path(tmp) / f"logo{ext}"
-        tmp_path.write_bytes(data)
+        await _save_upload_stream(file, tmp_path, 10 * 1024 * 1024, "Logo image")
         try:
             validate_image_asset(tmp_path)
         except ValueError as exc:
@@ -377,10 +414,9 @@ async def upload_music_asset(
     if ext not in {".mp3", ".wav", ".aac", ".m4a", ".ogg"}:
         raise HTTPException(status_code=400, detail="Background music must be MP3, WAV, AAC, M4A, or OGG")
 
-    data = await file.read()
     with tempfile.TemporaryDirectory(prefix="editflow_music_") as tmp:
         tmp_path = Path(tmp) / f"music{ext}"
-        tmp_path.write_bytes(data)
+        await _save_upload_stream(file, tmp_path, 50 * 1024 * 1024, "Background music file")
         try:
             duration = validate_audio_asset(tmp_path)
         except ValueError as exc:

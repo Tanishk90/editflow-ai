@@ -113,20 +113,46 @@ The end-to-end test suite (`tests/test_e2e_flow.py`) verifies:
 
 ---
 
-## Deployment (Vercel + Render)
+## Deployment (₹0 Free Stack: Vercel + Render + Neon + Cloudflare R2)
 
-### Backend, Worker, PostgreSQL & Redis on Render
-1. Push this repository to GitHub.
-2. In Render, create a **Blueprint** from `render.yaml` (provisions `editflow-api` Docker web service with FFmpeg+libass, `editflow-worker` Docker background worker, Managed PostgreSQL `editflow-db`, and Managed Redis `editflow-redis`).
-3. Configure environment variables on both `editflow-api` and `editflow-worker`:
-   - `S3_MODE=s3`, `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT_URL` (if using R2/MinIO), `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`
-   - `FRONTEND_URL=https://your-app.vercel.app`, `BACKEND_URL=https://editflow-api.onrender.com`
-   - `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`)
-   - `RAZORPAY_MODE=live` (or `test` for staging), `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`
-4. Point your Razorpay webhook URL to `https://editflow-api.onrender.com/api/billing/webhooks/razorpay`.
+This architecture launches with **₹0/month infrastructure spend** and no paid Redis or separate worker service:
 
-### Frontend on Vercel
+| Layer | Free Service | Configuration |
+|---|---|---|
+| **Frontend** | **Vercel Hobby** (`₹0`) | Root Directory `frontend`, `NEXT_PUBLIC_API_URL=https://<your-render-app>.onrender.com` |
+| **Backend + Worker** | **Render Free Web Service** (`₹0`) | `render.yaml` (`plan: free`, `RUN_EMBEDDED_WORKER=true`, `LOW_MEMORY_MODE=true`, `FFMPEG_THREADS=1`) |
+| **Database + Job Queue** | **Neon Free PostgreSQL** (`₹0`) | `DATABASE_URL` (`sslmode=require`), `QUEUE_BACKEND=postgres` (zero Redis required) |
+| **Media Storage** | **Cloudflare R2 Free Tier** (`₹0`) | `S3_MODE=s3`, `S3_REGION=auto`, `S3_ENDPOINT_URL=https://<account_id>.r2.cloudflarestorage.com` |
+| **AI & STT** | **Built-in Local / Optional Free Gemini** (`₹0`) | `AI_PROVIDER=auto`, `STT_PROVIDER=auto`, `ALLOW_LOCAL_WHISPER=false` |
+| **Payments** | **Razorpay Test Mode** (`₹0`) | `RAZORPAY_MODE=test` (built-in simulator when keys omitted) |
+
+### 1. Neon PostgreSQL (Free)
+1. Create a free project on [neon.tech](https://neon.tech) and copy the pooled connection string (`postgresql://...?sslmode=require`).
+
+### 2. Cloudflare R2 (Free 10 GB Storage, 0 Egress)
+1. Create a private R2 bucket (e.g., `editflow-private-media`) and an R2 API Token (Object Read & Write).
+2. Add a CORS policy on the R2 bucket so browser direct uploads from Vercel work:
+```json
+[
+  {
+    "AllowedOrigins": ["https://your-app.vercel.app", "http://localhost:3000"],
+    "AllowedMethods": ["GET", "PUT", "HEAD"],
+    "AllowedHeaders": ["Content-Type", "Content-Length"],
+    "MaxAgeSeconds": 3600
+  }
+]
+```
+
+### 3. Render Backend + Embedded Worker (Free)
+1. In Render, create a **Blueprint** from `render.yaml` (provisions only `editflow-api` on `plan: free`).
+2. Fill in the prompted `sync: false` environment variables:
+   - `DATABASE_URL` (from Neon)
+   - `FRONTEND_URL` (e.g. `https://your-app.vercel.app`)
+   - `BACKEND_URL` (e.g. `https://editflow-api.onrender.com`)
+   - `S3_ENDPOINT_URL`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (from Cloudflare R2)
+3. Deploy. Render automatically runs `alembic upgrade head` and starts Uvicorn (`--workers 1`) with the embedded PostgreSQL-backed background worker.
+
+### 4. Vercel Frontend (Free)
 1. Import the repository in Vercel and set **Root Directory** to `frontend`.
-2. Add environment variable:
-   - `NEXT_PUBLIC_API_URL=https://editflow-api.onrender.com`
-3. Deploy.
+2. Add `NEXT_PUBLIC_API_URL=https://editflow-api.onrender.com`.
+3. Deploy. The frontend includes automatic cold-start wake-up pings and retry handling for Render free-tier sleep.

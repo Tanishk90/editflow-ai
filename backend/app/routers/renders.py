@@ -8,7 +8,7 @@ from app.database import get_db
 from app.models import Project, RenderJob, User
 from app.schemas import ApproveRenderRequest, EditPlan, RenderJobOut
 from app.security import get_current_user
-from app.services.billing import calculate_charge_minutes, reserve_minutes_for_render
+from app.services.billing import calculate_charge_minutes, release_job_minutes, reserve_minutes_for_render
 from app.services.storage import storage_service
 from app.worker import enqueue_render_job
 
@@ -106,7 +106,20 @@ def approve_and_start_render(
     db.commit()
     db.refresh(job)
 
-    enqueue_render_job(job.id)
+    try:
+        enqueue_render_job(job.id)
+    except Exception as exc:
+        release_job_minutes(db, job.id, "Queue service unavailable")
+        job.status = "failed"
+        job.current_step = "failed"
+        job.error_message = "Queue service temporarily unavailable. Reserved minutes were released — please retry."
+        project.status = "failed"
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Render queue unavailable; reserved minutes were released cleanly. Please retry.",
+        ) from exc
+
     return {"render_job": _serialize_render_job(job, project), "deduplicated": False}
 
 
@@ -160,5 +173,18 @@ def retry_failed_render(
     db.commit()
     db.refresh(job)
 
-    enqueue_render_job(job.id)
+    try:
+        enqueue_render_job(job.id)
+    except Exception as exc:
+        release_job_minutes(db, job.id, "Queue service unavailable on retry")
+        job.status = "failed"
+        job.current_step = "failed"
+        job.error_message = "Queue service temporarily unavailable. Reserved minutes were released — please retry."
+        project.status = "failed"
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Render queue unavailable; reserved minutes were released cleanly. Please retry.",
+        ) from exc
+
     return {"render_job": _serialize_render_job(job, project)}

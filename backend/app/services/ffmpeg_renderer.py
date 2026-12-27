@@ -1,4 +1,5 @@
 from collections.abc import Callable
+import gc
 from pathlib import Path
 import subprocess
 
@@ -63,15 +64,24 @@ def _compute_crop_and_scale(
     focus: str,
     smart_reframe: SmartReframeConfig | None = None,
 ) -> tuple[str, int, int]:
+    scale_flags = "bilinear" if settings.LOW_MEMORY_MODE else "lanczos"
     if aspect_ratio == "original":
         out_w = max(2, src_w - (src_w % 2))
         out_h = max(2, src_h - (src_h % 2))
+        if settings.LOW_MEMORY_MODE and (out_h > settings.MAX_OUTPUT_HEIGHT or out_w > 1280):
+            ratio = min(1280 / float(out_w), settings.MAX_OUTPUT_HEIGHT / float(out_h))
+            out_w = max(2, int(round(out_w * ratio)))
+            out_h = max(2, int(round(out_h * ratio)))
+            out_w -= out_w % 2
+            out_h -= out_h % 2
+            return f"scale={out_w}:{out_h}:flags={scale_flags},setsar=1", out_w, out_h
         return "setsar=1", out_w, out_h
 
+    square_dim = 720 if (settings.LOW_MEMORY_MODE and settings.MAX_OUTPUT_HEIGHT <= 720) else 1080
     ratio_map = {
         "9:16": (9, 16, 720, 1280),
         "16:9": (16, 9, 1280, 720),
-        "1:1": (1, 1, 1080, 1080),
+        "1:1": (1, 1, square_dim, square_dim),
     }
     rw, rh, final_w, final_h = ratio_map[aspect_ratio]
     target_ratio = rw / rh
@@ -109,7 +119,7 @@ def _compute_crop_and_scale(
         else:
             y_expr = f"(ih-{crop_h})/2"
 
-    vf = f"crop={crop_w}:{crop_h}:{x_expr}:{y_expr},scale={final_w}:{final_h}:flags=lanczos,setsar=1"
+    vf = f"crop={crop_w}:{crop_h}:{x_expr}:{y_expr},scale={final_w}:{final_h}:flags={scale_flags},setsar=1"
     return vf, final_w, final_h
 
 
@@ -243,75 +253,108 @@ def render_video_with_plan(
 
     logs.append(f"Timeline segments ({len(segments)}): {segments}")
 
-    # Step 2: Materialize timeline stage (cut + transitions) into stage1.mp4
-    report(35, "Cutting segments and applying transitions")
-    stage1_path = work_dir / "stage1.mp4"
-    filter_parts: list[str] = []
-    input_args = [settings.FFMPEG_BIN, "-y", "-i", str(source_path)]
+    # Step 2: Materialize timeline stage (cut + transitions) into stage1.mp4 unless full clip is untouched
+    needs_timeline_assembly = not (
+        len(segments) == 1
+        and segments[0][0] <= 0.05
+        and abs(segments[0][1] - meta.duration_seconds) <= 0.1
+        and meta.has_audio
+    )
 
-    if not meta.has_audio:
-        input_args.extend(["-f", "lavfi", "-t", f"{meta.duration_seconds}", "-i", "anullsrc=r=44100:cl=stereo"])
-        audio_input_idx = 1
+    stage1_is_temp = False
+    if not needs_timeline_assembly:
+        report(38, "Skipping timeline cut stage (full clip retained)")
+        stage1_path = source_path
+        stage1_meta = meta
+        logs.append("Timeline assembly skipped (single full segment)")
     else:
-        audio_input_idx = 0
+        report(35, "Cutting segments and applying transitions")
+        stage1_path = work_dir / "stage1.mp4"
+        stage1_is_temp = True
+        filter_parts: list[str] = []
+        input_args = [settings.FFMPEG_BIN, "-y", "-i", str(source_path)]
 
-    for idx, (s, e) in enumerate(segments):
-        filter_parts.append(f"[0:v]trim=start={s}:end={e},setpts=PTS-STARTPTS[v{idx}]")
-        filter_parts.append(f"[{audio_input_idx}:a]atrim=start={s}:end={e},asetpts=PTS-STARTPTS[a{idx}]")
+        if not meta.has_audio:
+            input_args.extend(["-f", "lavfi", "-t", f"{meta.duration_seconds}", "-i", "anullsrc=r=44100:cl=stereo"])
+            audio_input_idx = 1
+        else:
+            audio_input_idx = 0
 
-    if len(segments) == 1:
-        filter_parts.append("[v0]null[vmain]")
-        filter_parts.append("[a0]anull[amain]")
-    elif plan.transitions.enabled and all((e - s) > (plan.transitions.duration_sec * 2.2) for s, e in segments):
-        td = plan.transitions.duration_sec
-        xfade_name = {
-            "crossfade": "fade",
-            "fade_black": "fadeblack",
-            "dissolve": "dissolve",
-        }.get(plan.transitions.transition_type, "fade")
+        for idx, (s, e) in enumerate(segments):
+            filter_parts.append(f"[0:v]trim=start={s}:end={e},setpts=PTS-STARTPTS[v{idx}]")
+            filter_parts.append(f"[{audio_input_idx}:a]atrim=start={s}:end={e},asetpts=PTS-STARTPTS[a{idx}]")
 
-        prev_v = "v0"
-        prev_a = "a0"
-        cum_dur = segments[0][1] - segments[0][0]
-        for idx in range(1, len(segments)):
-            offset = max(0.05, round(cum_dur - td, 3))
-            out_v = "vmain" if idx == len(segments) - 1 else f"vx{idx}"
-            out_a = "amain" if idx == len(segments) - 1 else f"ax{idx}"
-            filter_parts.append(f"[{prev_v}][v{idx}]xfade=transition={xfade_name}:duration={td}:offset={offset}[{out_v}]")
-            filter_parts.append(f"[{prev_a}][a{idx}]acrossfade=d={td}[{out_a}]")
-            prev_v = out_v
-            prev_a = out_a
-            cum_dur = offset + (segments[idx][1] - segments[idx][0])
-    else:
-        pairs = "".join(f"[v{i}][a{i}]" for i in range(len(segments)))
-        filter_parts.append(f"{pairs}concat=n={len(segments)}:v=1:a=1[vmain][amain]")
+        if len(segments) == 1:
+            filter_parts.append("[v0]null[vmain]")
+            filter_parts.append("[a0]anull[amain]")
+        elif plan.transitions.enabled and all((e - s) > (plan.transitions.duration_sec * 2.2) for s, e in segments):
+            td = plan.transitions.duration_sec
+            xfade_name = {
+                "crossfade": "fade",
+                "fade_black": "fadeblack",
+                "dissolve": "dissolve",
+            }.get(plan.transitions.transition_type, "fade")
 
-    cmd_stage1 = input_args + [
-        "-filter_complex",
-        ";".join(filter_parts),
-        "-map",
-        "[vmain]",
-        "-map",
-        "[amain]",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "20",
-        "-c:a",
-        "aac",
-        "-ar",
-        "44100",
-        "-ac",
-        "2",
-        str(stage1_path),
-    ]
-    proc1 = subprocess.run(cmd_stage1, capture_output=True, text=True, timeout=600)
-    if proc1.returncode != 0:
-        raise RuntimeError(f"Timeline assembly failed: {proc1.stderr[-500:]}")
+            prev_v = "v0"
+            prev_a = "a0"
+            cum_dur = segments[0][1] - segments[0][0]
+            for idx in range(1, len(segments)):
+                offset = max(0.05, round(cum_dur - td, 3))
+                out_v = "vmain" if idx == len(segments) - 1 else f"vx{idx}"
+                out_a = "amain" if idx == len(segments) - 1 else f"ax{idx}"
+                filter_parts.append(f"[{prev_v}][v{idx}]xfade=transition={xfade_name}:duration={td}:offset={offset}[{out_v}]")
+                filter_parts.append(f"[{prev_a}][a{idx}]acrossfade=d={td}[{out_a}]")
+                prev_v = out_v
+                prev_a = out_a
+                cum_dur = offset + (segments[idx][1] - segments[idx][0])
+        else:
+            pairs = "".join(f"[v{i}][a{i}]" for i in range(len(segments)))
+            filter_parts.append(f"{pairs}concat=n={len(segments)}:v=1:a=1[vmain][amain]")
 
-    stage1_meta = probe_video_file(stage1_path, max_duration_seconds=3600, max_size_bytes=5 * 1024 * 1024 * 1024)
+        low_mem_args = (
+            [
+                "-filter_threads",
+                "1",
+                "-filter_complex_threads",
+                "1",
+                "-x264-params",
+                "rc-lookahead=10:ref=1:bframes=2",
+                "-max_muxing_queue_size",
+                "512",
+            ]
+            if settings.LOW_MEMORY_MODE
+            else []
+        )
+
+        cmd_stage1 = input_args + [
+            "-threads",
+            str(max(1, settings.FFMPEG_THREADS)),
+            "-filter_complex",
+            ";".join(filter_parts),
+            "-map",
+            "[vmain]",
+            "-map",
+            "[amain]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            settings.FFMPEG_PRESET,
+            "-crf",
+            "22" if settings.LOW_MEMORY_MODE else "20",
+            *low_mem_args,
+            "-c:a",
+            "aac",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            str(stage1_path),
+        ]
+        proc1 = subprocess.run(cmd_stage1, capture_output=True, text=True, timeout=600)
+        if proc1.returncode != 0:
+            raise RuntimeError(f"Timeline assembly failed: {proc1.stderr[-500:]}")
+
+        stage1_meta = probe_video_file(stage1_path, max_duration_seconds=3600, max_size_bytes=5 * 1024 * 1024 * 1024)
 
     # Step 3: Subtitles (user-edited segments or STT on stage1)
     ass_path: Path | None = None
@@ -457,7 +500,24 @@ def render_video_with_plan(
     else:
         final_a_map = "[a_voice]"
 
+    final_low_mem_args = (
+        [
+            "-filter_threads",
+            "1",
+            "-filter_complex_threads",
+            "1",
+            "-x264-params",
+            "rc-lookahead=10:ref=1:bframes=2",
+            "-max_muxing_queue_size",
+            "512",
+        ]
+        if settings.LOW_MEMORY_MODE
+        else []
+    )
+    final_preset = settings.FFMPEG_PRESET if settings.LOW_MEMORY_MODE else "medium"
     cmd_final = final_inputs + [
+        "-threads",
+        str(max(1, settings.FFMPEG_THREADS)),
         "-filter_complex",
         ";".join(fc_parts),
         "-map",
@@ -467,9 +527,10 @@ def render_video_with_plan(
         "-c:v",
         "libx264",
         "-preset",
-        "medium",
+        final_preset,
         "-crf",
-        "21",
+        "23" if settings.LOW_MEMORY_MODE else "21",
+        *final_low_mem_args,
         "-pix_fmt",
         "yuv420p",
         "-movflags",
@@ -477,16 +538,19 @@ def render_video_with_plan(
         "-c:a",
         "aac",
         "-b:a",
-        "192k",
+        "128k" if settings.LOW_MEMORY_MODE else "192k",
         str(output_path),
     ]
     proc2 = subprocess.run(cmd_final, capture_output=True, text=True, timeout=900)
+    if stage1_is_temp and stage1_path.is_file():
+        stage1_path.unlink(missing_ok=True)
     if proc2.returncode != 0:
         raise RuntimeError(f"Final FFmpeg render failed: {proc2.stderr[-600:]}")
 
     out_meta = probe_video_file(output_path, max_duration_seconds=3600, max_size_bytes=5 * 1024 * 1024 * 1024)
     report(95, "Finalizing output upload")
     logs.append(f"Output: {out_meta.width}x{out_meta.height}, {out_meta.duration_seconds}s, {out_meta.size_bytes} bytes")
+    gc.collect()
     return {
         "output_duration_seconds": out_meta.duration_seconds,
         "output_size_bytes": out_meta.size_bytes,

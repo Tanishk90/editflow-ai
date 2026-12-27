@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import logging
 from pathlib import Path
 import shutil
 from urllib.parse import urlencode
@@ -10,24 +11,39 @@ from app.config import settings
 from app.security import sign_local_token
 
 
+logger = logging.getLogger("editflow.storage")
+
+
 class StorageService:
     def __init__(self) -> None:
         self.mode = settings.S3_MODE.lower()
         self.bucket = settings.S3_BUCKET
         self.local_root = Path(settings.LOCAL_STORAGE_DIR).resolve()
         if self.mode == "local":
+            if settings.APP_ENV == "production":
+                logger.warning(
+                    "S3_MODE=local is active in production; uploads will be lost on ephemeral container restarts. Configure S3_MODE=s3."
+                )
             (self.local_root / self.bucket).mkdir(parents=True, exist_ok=True)
             self._s3 = None
         else:
+            if not (self.bucket and settings.S3_ACCESS_KEY_ID and settings.S3_SECRET_ACCESS_KEY):
+                raise RuntimeError(
+                    "S3_MODE=s3 requires S3_BUCKET, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY."
+                )
             kwargs: dict = {
                 "region_name": settings.S3_REGION,
-                "config": Config(signature_version="s3v4"),
+                "config": Config(
+                    signature_version="s3v4",
+                    s3={"addressing_style": "path"},
+                    request_checksum_calculation="when_required",
+                    response_checksum_validation="when_required",
+                ),
             }
             if settings.S3_ENDPOINT_URL:
                 kwargs["endpoint_url"] = settings.S3_ENDPOINT_URL
-            if settings.S3_ACCESS_KEY_ID and settings.S3_SECRET_ACCESS_KEY:
-                kwargs["aws_access_key_id"] = settings.S3_ACCESS_KEY_ID
-                kwargs["aws_secret_access_key"] = settings.S3_SECRET_ACCESS_KEY
+            kwargs["aws_access_key_id"] = settings.S3_ACCESS_KEY_ID
+            kwargs["aws_secret_access_key"] = settings.S3_SECRET_ACCESS_KEY
             self._s3 = boto3.client("s3", **kwargs)
 
     def _safe_local_path(self, key: str) -> Path:

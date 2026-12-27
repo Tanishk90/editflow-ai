@@ -1,3 +1,4 @@
+import gc
 from pathlib import Path
 
 import cv2
@@ -16,8 +17,9 @@ def detect_faces_for_reframing(
     and compute normalized focus coordinates for vertical (9:16) or square (1:1) smart reframing.
     """
     fps_sample = sample_fps or settings.ANALYSIS_FACE_SAMPLE_FPS
-    if duration_seconds > 300:
+    if settings.LOW_MEMORY_MODE or duration_seconds > 300:
         fps_sample = min(fps_sample, 0.5)
+    max_samples = 60 if settings.LOW_MEMORY_MODE else 120
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -68,10 +70,11 @@ def detect_faces_for_reframing(
                             )
                             detected += 1
             frame_idx += 1
-            if sampled >= 120:
+            if sampled >= max_samples:
                 break
     finally:
         cap.release()
+        gc.collect()
 
     if keyframes:
         avg_x = round(sum(k.focus_x_norm for k in keyframes) / len(keyframes), 3)

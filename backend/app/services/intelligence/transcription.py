@@ -112,11 +112,14 @@ def transcribe_video_with_timestamps(
                 warning = f"OpenAI Whisper transcription failed ({exc}); used local speech-activity fallback."
 
     if provider == "faster_whisper":
-        try:
-            segs = _transcribe_with_faster_whisper(wav_path, duration_sec, language)
-            return segs, "faster_whisper", None
-        except Exception as exc:
-            warning = f"Local Whisper transcription unavailable ({exc}); used speech-activity fallback."
+        if not settings.ALLOW_LOCAL_WHISPER:
+            warning = "Local Whisper model loading is disabled in low-memory mode; used speech-activity fallback."
+        else:
+            try:
+                segs = _transcribe_with_faster_whisper(wav_path, duration_sec, language)
+                return segs, "faster_whisper", None
+            except Exception as exc:
+                warning = f"Local Whisper transcription unavailable ({exc}); used speech-activity fallback."
 
     # Deterministic local speech-activity fallback (offline, zero API cost)
     intervals = detect_non_silent_intervals(
